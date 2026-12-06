@@ -719,3 +719,249 @@ def test_openapi_describes_replace_ingredients(client: TestClient) -> None:
     assert route["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith(
         "/RecipeDetail"
     )
+
+
+# PUT /recipes/{slug}: replace the numbers and the text of one locale.
+
+
+def update_body(**overrides: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "servings": 2,
+        "prep_minutes": None,
+        "cook_minutes": 15,
+        "translation": {
+            "locale": "en",
+            "title": "  Potato dumplings ",
+            "description": "   ",
+            "ingredients": [" 500 g potatoes "],
+            "steps": [],
+        },
+    }
+    body.update(overrides)
+    return body
+
+
+def test_update_recipe_replaces_numbers_and_one_locale(client: TestClient) -> None:
+    client.post("/recipes", json=recipe_body())
+
+    response = client.put("/recipes/dumplings", json=update_body())
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["slug"] == "dumplings"
+    assert data["locale"] == "en"
+    assert data["title"] == "Potato dumplings"
+    assert data["description"] is None
+    assert data["ingredients"] == ["500 g potatoes"]
+    assert data["steps"] == []
+    assert (data["servings"], data["prep_minutes"], data["cook_minutes"]) == (2, None, 15)
+    saved = client.get("/recipes/dumplings").json()
+    assert saved["title"] == "Potato dumplings"
+    assert saved["description"] is None
+    assert saved["ingredients"] == ["500 g potatoes"]
+    assert saved["steps"] == []
+    assert (saved["servings"], saved["prep_minutes"], saved["cook_minutes"]) == (2, None, 15)
+    assert saved["slug"] == "dumplings"
+
+
+def test_update_recipe_leaves_other_locales_alone(client: TestClient) -> None:
+    client.post("/recipes", json=recipe_body())
+
+    assert client.put("/recipes/dumplings", json=update_body()).status_code == 200
+
+    polish = client.get("/recipes/dumplings", params={"locale": "pl"}).json()
+    assert polish["locale"] == "pl"
+    assert polish["title"] == "Pierogi"
+    assert polish["ingredients"] == []
+    assert (polish["servings"], polish["prep_minutes"], polish["cook_minutes"]) == (2, None, 15)
+
+
+def test_update_recipe_can_clear_all_numbers(client: TestClient) -> None:
+    client.post("/recipes", json=recipe_body())
+
+    response = client.put(
+        "/recipes/dumplings",
+        json=update_body(servings=None, prep_minutes=None, cook_minutes=None),
+    )
+
+    assert response.status_code == 200
+    saved = client.get("/recipes/dumplings").json()
+    assert (saved["servings"], saved["prep_minutes"], saved["cook_minutes"]) == (None, None, None)
+
+
+def test_update_recipe_stores_empty_ingredients_and_steps(client: TestClient) -> None:
+    client.post("/recipes", json=recipe_body())
+    translation = {
+        "locale": "en",
+        "title": "Dumplings",
+        "ingredients": [],
+        "steps": [],
+    }
+
+    response = client.put("/recipes/dumplings", json=update_body(translation=translation))
+
+    assert response.status_code == 200
+    saved = client.get("/recipes/dumplings").json()
+    assert saved["ingredients"] == []
+    assert saved["steps"] == []
+
+
+def test_update_recipe_unknown_slug_is_404(client: TestClient) -> None:
+    assert client.put("/recipes/nope", json=update_body()).status_code == 404
+    assert client.get("/recipes").json() == []
+
+
+def test_update_recipe_needs_an_existing_locale(client: TestClient) -> None:
+    client.post("/recipes", json=recipe_body())
+    translation = {"locale": "ru", "title": "Вареники", "ingredients": [], "steps": []}
+
+    response = client.put("/recipes/dumplings", json=update_body(translation=translation))
+
+    assert response.status_code == 404
+    assert client.get("/recipes/dumplings", params={"locale": "ru"}).json()["locale"] == "en"
+    saved = client.get("/recipes/dumplings").json()
+    assert saved["title"] == "Dumplings"
+    assert saved["ingredients"] == ["500 g flour", "2 eggs"]
+    assert (saved["servings"], saved["prep_minutes"], saved["cook_minutes"]) == (4, 20, 40)
+
+
+def _translation(**overrides: Any) -> dict[str, Any]:
+    translation: dict[str, Any] = {
+        "locale": "en",
+        "title": "Dumplings",
+        "ingredients": [],
+        "steps": [],
+    }
+    translation.update(overrides)
+    return translation
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"servings": 2, "prep_minutes": 1, "cook_minutes": 1},
+        update_body(translation=_translation(title="   ")),
+        update_body(servings=0),
+        update_body(prep_minutes=-1),
+        update_body(cook_minutes=-1),
+        update_body(translation=_translation(ingredients=["flour", "  "])),
+        update_body(translation=_translation(steps=["  "])),
+        update_body(translation=_translation(title="x" * 301)),
+        update_body(translation=_translation(locale="de")),
+        update_body(extra="nope"),
+    ],
+    ids=[
+        "no-translation",
+        "blank-title",
+        "zero-servings",
+        "negative-prep",
+        "negative-cook",
+        "blank-ingredient",
+        "blank-step",
+        "long-title",
+        "unknown-locale",
+        "unknown-field",
+    ],
+)
+def test_update_recipe_rejects_invalid_input(client: TestClient, body: dict[str, Any]) -> None:
+    client.post("/recipes", json=recipe_body())
+
+    assert client.put("/recipes/dumplings", json=body).status_code == 422
+    saved = client.get("/recipes/dumplings").json()
+    assert saved["title"] == "Dumplings"
+    assert (saved["servings"], saved["prep_minutes"], saved["cook_minutes"]) == (4, 20, 40)
+
+
+def test_update_recipe_is_private(
+    client: TestClient, stranger: TestClient, anon: TestClient
+) -> None:
+    client.post("/recipes", json=recipe_body())
+
+    assert anon.put("/recipes/dumplings", json=update_body()).status_code == 401
+    assert stranger.put("/recipes/dumplings", json=update_body()).status_code == 404
+    saved = client.get("/recipes/dumplings").json()
+    assert saved["title"] == "Dumplings"
+    assert saved["ingredients"] == ["500 g flour", "2 eggs"]
+    assert (saved["servings"], saved["prep_minutes"], saved["cook_minutes"]) == (4, 20, 40)
+    assert stranger.get("/recipes").json() == []
+
+
+def test_openapi_describes_update_recipe(client: TestClient) -> None:
+    route = client.get("/openapi.json").json()["paths"]["/recipes/{slug}"]["put"]
+
+    assert route["security"]
+    assert route["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith(
+        "/RecipeDetail"
+    )
+
+
+# DELETE /recipes/{slug}: remove the recipe and its stored media.
+
+
+def test_delete_recipe(client: TestClient) -> None:
+    client.post("/recipes", json=recipe_body())
+
+    response = client.delete("/recipes/dumplings")
+
+    assert response.status_code == 204
+    assert response.content == b""
+    assert client.get("/recipes/dumplings").status_code == 404
+    assert client.get("/recipes").json() == []
+
+
+def test_delete_recipe_keeps_the_other_recipes(client: TestClient) -> None:
+    client.post("/recipes", json=recipe_body())
+    client.post("/recipes", json=recipe_body(translations=[{"locale": "en", "title": "Soup"}]))
+
+    assert client.delete("/recipes/dumplings").status_code == 204
+
+    assert [r["slug"] for r in client.get("/recipes").json()] == ["soup"]
+
+
+def test_delete_recipe_deletes_its_stored_media(
+    client: TestClient, storage: FakeStorage, db: sessionmaker[Session]
+) -> None:
+    client.post("/recipes", json=recipe_body())
+    client.post("/recipes", json=recipe_body(translations=[{"locale": "en", "title": "Soup"}]))
+    with db() as session, session.begin():
+        recipe = session.scalars(select(Recipe).where(Recipe.slug == "dumplings")).one()
+        recipe.images = [Image(position=0, storage_key="d/1.png", content_type="image/png")]
+        recipe.videos = [Video(position=0, storage_key="d/1.mp4", content_type="video/mp4")]
+        soup = session.scalars(select(Recipe).where(Recipe.slug == "soup")).one()
+        soup.images = [Image(position=0, storage_key="s/1.png", content_type="image/png")]
+    storage.objects["d/1.png"] = StoredObject(10, "image/png")
+    storage.objects["d/1.mp4"] = StoredObject(10, "video/mp4")
+    storage.objects["s/1.png"] = StoredObject(10, "image/png")
+
+    assert client.delete("/recipes/dumplings").status_code == 204
+
+    assert "d/1.png" not in storage.objects
+    assert "d/1.mp4" not in storage.objects
+    assert "s/1.png" in storage.objects
+    with db() as session:
+        assert [i.storage_key for i in session.scalars(select(Image))] == ["s/1.png"]
+        assert list(session.scalars(select(Video))) == []
+
+
+def test_delete_recipe_unknown_slug_is_404(client: TestClient) -> None:
+    assert client.delete("/recipes/nope").status_code == 404
+
+
+def test_delete_recipe_is_private(
+    client: TestClient, stranger: TestClient, anon: TestClient, storage: FakeStorage
+) -> None:
+    client.post("/recipes", json=recipe_body())
+    key = upload(client, storage, "images", "image/png")
+    client.post("/recipes/dumplings/images", json={"storage_key": key})
+
+    assert anon.delete("/recipes/dumplings").status_code == 401
+    assert stranger.delete("/recipes/dumplings").status_code == 404
+    assert client.get("/recipes/dumplings").status_code == 200
+    assert key in storage.objects
+
+
+def test_openapi_describes_delete_recipe(client: TestClient) -> None:
+    route = client.get("/openapi.json").json()["paths"]["/recipes/{slug}"]["delete"]
+
+    assert route["security"]
+    assert "204" in route["responses"]
