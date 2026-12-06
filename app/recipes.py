@@ -1,4 +1,6 @@
+import uuid
 from collections.abc import Container, Iterable
+from fractions import Fraction
 from typing import Annotated, Protocol
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -9,6 +11,8 @@ from sqlalchemy.orm import Session, selectinload
 from app import models, schemas
 from app.auth import CurrentUser
 from app.db import get_session
+from app.labels import labels_for_ids, labels_out
+from app.portions import scale_ingredients
 from app.slugs import slugify
 from app.storage import (
     IMAGE_CONTENT_TYPES,
@@ -71,6 +75,8 @@ def find_recipe(session: Session, owner: models.User, slug: str) -> models.Recip
             selectinload(models.Recipe.translations),
             selectinload(models.Recipe.images),
             selectinload(models.Recipe.videos),
+            selectinload(models.Recipe.nutrition),
+            selectinload(models.Recipe.labels),
         )
         .where(models.Recipe.owner_id == owner.id, models.Recipe.slug == slug)
     ).one_or_none()
@@ -98,6 +104,23 @@ def video_out(video: models.Video, storage: ImageStorage) -> schemas.RecipeVideo
     )
 
 
+def nutrition_out(nutrition: models.RecipeNutrition | None) -> schemas.Nutrition | None:
+    if nutrition is None:
+        return None
+    return schemas.Nutrition(
+        basis=nutrition.basis,  # type: ignore[arg-type]
+        source=nutrition.source,  # type: ignore[arg-type]
+        calories_kcal=nutrition.calories_kcal,
+        protein_g=nutrition.protein_g,
+        fat_g=nutrition.fat_g,
+        carbohydrate_g=nutrition.carbohydrate_g,
+        fiber_g=nutrition.fiber_g,
+        micronutrients=[
+            schemas.Micronutrient.model_validate(item) for item in nutrition.micronutrients
+        ],
+    )
+
+
 def detail_out(
     recipe: models.Recipe, text: models.RecipeTranslation, storage: ImageStorage
 ) -> schemas.RecipeDetail:
@@ -116,6 +139,8 @@ def detail_out(
         updated_at=recipe.updated_at,
         images=[image_out(image, storage) for image in recipe.images],
         videos=[video_out(video, storage) for video in recipe.videos],
+        nutrition=nutrition_out(recipe.nutrition),
+        labels=labels_out(recipe.labels),
     )
 
 
@@ -158,13 +183,31 @@ def list_recipes(
     locale: models.Locale = models.Locale.en,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    label: Annotated[uuid.UUID | None, Query()] = None,
 ) -> list[schemas.RecipeSummary]:
-    """Recipes, newest first, with text in `locale` where a translation exists."""
+    """Recipes, newest first, with text in `locale` where a translation exists.
+
+    `label` keeps only recipes that carry that label. An unknown id, or another user's
+    custom label, yields an empty list rather than an error.
+    """
+    if label is not None:
+        chosen = session.get(models.Label, label)
+        if chosen is None or (chosen.owner_id is not None and chosen.owner_id != user.id):
+            return []
     recipes = session.scalars(
         select(models.Recipe)
-        .options(selectinload(models.Recipe.translations), selectinload(models.Recipe.images))
+        .options(
+            selectinload(models.Recipe.translations),
+            selectinload(models.Recipe.images),
+            selectinload(models.Recipe.nutrition),
+            selectinload(models.Recipe.labels),
+        )
         # A recipe with no text can't be listed; skip it in SQL so paging stays exact.
-        .where(models.Recipe.owner_id == user.id, models.Recipe.translations.any())
+        .where(
+            models.Recipe.owner_id == user.id,
+            models.Recipe.translations.any(),
+            *([models.Recipe.labels.any(models.Label.id == label)] if label is not None else []),
+        )
         .order_by(models.Recipe.created_at.desc(), models.Recipe.id)
         .limit(limit)
         .offset(offset)
@@ -184,6 +227,8 @@ def list_recipes(
                 cook_minutes=recipe.cook_minutes,
                 created_at=recipe.created_at,
                 cover=image_out(recipe.images[0], storage) if recipe.images else None,
+                nutrition=nutrition_out(recipe.nutrition),
+                labels=labels_out(recipe.labels),
             )
         )
     return summaries
@@ -379,3 +424,142 @@ def add_video(
     recipe.videos.append(video)
     commit_media(session)
     return video_out(video, storage)
+
+
+def _nutrition_empty(body: schemas.NutritionUpdate) -> bool:
+    return (
+        body.calories_kcal is None
+        and body.protein_g is None
+        and body.fat_g is None
+        and body.carbohydrate_g is None
+        and body.fiber_g is None
+        and not body.micronutrients
+    )
+
+
+@router.put(
+    "/{slug}/nutrition", response_model=schemas.RecipeDetail, status_code=status.HTTP_200_OK
+)
+def replace_nutrition(
+    slug: str,
+    body: schemas.NutritionUpdate,
+    session: SessionDep,
+    storage: StorageDep,
+    user: CurrentUser,
+    locale: models.Locale = models.Locale.en,
+) -> schemas.RecipeDetail:
+    """Replace this recipe's nutrition. An empty body deletes it. The source is manual."""
+    recipe = find_recipe(session, user, slug)
+    if _nutrition_empty(body):
+        recipe.nutrition = None
+    else:
+        values = body.model_dump()
+        values["micronutrients"] = [item.model_dump() for item in body.micronutrients]
+        values["source"] = "manual"
+        if recipe.nutrition is None:
+            recipe.nutrition = models.RecipeNutrition(**values)
+        else:
+            for field, value in values.items():
+                setattr(recipe.nutrition, field, value)
+    recipe.updated_at = func.now()
+    session.commit()
+    return detail_out(recipe, pick_translation(recipe.translations, locale), storage)
+
+
+@router.put("/{slug}/labels", response_model=schemas.RecipeDetail, status_code=status.HTTP_200_OK)
+def replace_labels(
+    slug: str,
+    body: schemas.RecipeLabelsUpdate,
+    session: SessionDep,
+    storage: StorageDep,
+    user: CurrentUser,
+    locale: models.Locale = models.Locale.en,
+) -> schemas.RecipeDetail:
+    """Replace the labels on this recipe. Built-ins and this user's labels are allowed."""
+    recipe = find_recipe(session, user, slug)
+    recipe.labels = labels_for_ids(session, user, body.label_ids)
+    recipe.updated_at = func.now()
+    session.commit()
+    return detail_out(recipe, pick_translation(recipe.translations, locale), storage)
+
+
+@router.get(
+    "/{slug}/comments", response_model=list[schemas.RecipeComment], status_code=status.HTTP_200_OK
+)
+def list_comments(slug: str, session: SessionDep, user: CurrentUser) -> list[schemas.RecipeComment]:
+    """Notes on this recipe, oldest first."""
+    recipe = find_recipe(session, user, slug)
+    comments = session.scalars(
+        select(models.RecipeComment)
+        .where(
+            models.RecipeComment.recipe_id == recipe.id,
+            models.RecipeComment.owner_id == user.id,
+        )
+        .order_by(models.RecipeComment.created_at, models.RecipeComment.id)
+    ).all()
+    return [schemas.RecipeComment.model_validate(comment) for comment in comments]
+
+
+@router.post(
+    "/{slug}/comments",
+    response_model=schemas.RecipeComment,
+    status_code=status.HTTP_201_CREATED,
+)
+def add_comment(
+    slug: str, body: schemas.CommentCreate, session: SessionDep, user: CurrentUser
+) -> schemas.RecipeComment:
+    recipe = find_recipe(session, user, slug)
+    comment = models.RecipeComment(recipe_id=recipe.id, owner_id=user.id, body=body.body)
+    session.add(comment)
+    session.commit()
+    return schemas.RecipeComment.model_validate(comment)
+
+
+@router.delete(
+    "/{slug}/comments/{comment_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+)
+def delete_comment(
+    slug: str, comment_id: uuid.UUID, session: SessionDep, user: CurrentUser
+) -> Response:
+    """Delete one note. Someone else's recipe or note is a 404."""
+    recipe = find_recipe(session, user, slug)
+    comment = session.scalars(
+        select(models.RecipeComment).where(
+            models.RecipeComment.id == comment_id,
+            models.RecipeComment.recipe_id == recipe.id,
+            models.RecipeComment.owner_id == user.id,
+        )
+    ).one_or_none()
+    if comment is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="comment not found")
+    session.delete(comment)
+    session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/{slug}/servings", response_model=schemas.RecipeDetail, status_code=status.HTTP_200_OK
+)
+def change_servings(
+    slug: str,
+    body: schemas.ServingsChange,
+    session: SessionDep,
+    storage: StorageDep,
+    user: CurrentUser,
+    locale: models.Locale = models.Locale.en,
+) -> schemas.RecipeDetail:
+    """Scale every translation's ingredient quantities from the current servings to the new ones."""
+    recipe = find_recipe(session, user, slug)
+    if recipe.servings is None or recipe.servings < 1:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail="servings unknown")
+    text = pick_translation(recipe.translations, locale)
+    if body.servings != recipe.servings:
+        factor = Fraction(body.servings, recipe.servings)
+        for translation in recipe.translations:
+            translation.ingredients = scale_ingredients(list(translation.ingredients), factor)
+        recipe.servings = body.servings
+        recipe.updated_at = func.now()
+        session.commit()
+    return detail_out(recipe, text, storage)

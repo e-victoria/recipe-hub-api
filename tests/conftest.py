@@ -73,6 +73,28 @@ def user_id(user: dict) -> uuid.UUID:
 
 
 @pytest.fixture
+def storage(anon: TestClient) -> Iterator[None]:
+    """Recipe responses build media URLs, so keep those tests off the real bucket."""
+    from app.storage import get_storage
+
+    class FakeStorage:
+        def download_url(self, key: str) -> str:
+            return f"https://media.test/{key}"
+
+        def upload_url(self, key: str, content_type: str) -> str:
+            return f"https://upload.test/{key}?type={content_type}"
+
+        def head(self, key: str) -> None:
+            return None
+
+        def delete(self, key: str) -> None:
+            return None
+
+    app.dependency_overrides[get_storage] = lambda: FakeStorage()
+    yield
+
+
+@pytest.fixture
 def client(user: dict, signed_in: SignedIn) -> TestClient:
     """A client signed in as `user`."""
     return signed_in(user["token"])

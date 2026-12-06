@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from app import assistant, auth, recipes
+from app import assistant, auth, family, labels, meal_plan, recipes
 from app.db import get_engine
 from app.settings import settings
 
@@ -27,6 +27,9 @@ app.add_middleware(
 
 app.include_router(auth.router)
 app.include_router(recipes.router)
+app.include_router(labels.router)
+app.include_router(family.router)
+app.include_router(meal_plan.router)
 app.include_router(assistant.router)
 
 

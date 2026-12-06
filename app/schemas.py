@@ -1,6 +1,7 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -9,6 +10,7 @@ from pydantic import (
     Field,
     StringConstraints,
     field_validator,
+    model_validator,
 )
 from pydantic_core import PydanticCustomError
 
@@ -128,6 +130,82 @@ class RecipeImage(BaseModel):
     height: int | None
 
 
+NutrientCode = Literal[
+    "sodium_mg",
+    "potassium_mg",
+    "calcium_mg",
+    "iron_mg",
+    "vitamin_a_ug",
+    "vitamin_c_mg",
+    "vitamin_d_ug",
+]
+Grams = Annotated[float, Field(ge=0)]
+NutritionBasis = Literal["serving", "recipe"]
+NutritionSource = Literal["manual", "estimated"]
+
+
+class Micronutrient(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: NutrientCode
+    amount: Grams
+
+
+def _unique_nutrients(value: list[Micronutrient]) -> list[Micronutrient]:
+    codes = [item.code for item in value]
+    if len(codes) != len(set(codes)):
+        raise PydanticCustomError("duplicate_nutrient", "each nutrient may appear only once")
+    return value
+
+
+class Nutrition(BaseModel):
+    """Amounts for one serving, or for the whole recipe when `basis` is "recipe"."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    basis: NutritionBasis
+    source: NutritionSource
+    calories_kcal: Annotated[int, Field(ge=0)] | None = None
+    protein_g: Grams | None = None
+    fat_g: Grams | None = None
+    carbohydrate_g: Grams | None = None
+    fiber_g: Grams | None = None
+    micronutrients: list[Micronutrient] = []
+
+    @field_validator("micronutrients")
+    @classmethod
+    def one_each(cls, value: list[Micronutrient]) -> list[Micronutrient]:
+        return _unique_nutrients(value)
+
+
+class NutritionUpdate(BaseModel):
+    """Replaces a recipe's nutrition. The saved source is always manual."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    basis: NutritionBasis
+    calories_kcal: Annotated[int, Field(ge=0)] | None = None
+    protein_g: Grams | None = None
+    fat_g: Grams | None = None
+    carbohydrate_g: Grams | None = None
+    fiber_g: Grams | None = None
+    micronutrients: list[Micronutrient] = []
+
+    @field_validator("micronutrients")
+    @classmethod
+    def one_each(cls, value: list[Micronutrient]) -> list[Micronutrient]:
+        return _unique_nutrients(value)
+
+
+class Label(BaseModel):
+    """`name` is null for a built-in; the web app translates `label.builtin.{key}`."""
+
+    id: uuid.UUID
+    key: str
+    name: str | None
+    builtin: bool
+
+
 class RecipeSummary(BaseModel):
     """A recipe for lists, in one locale. `locale` says which one the text is in."""
 
@@ -142,6 +220,8 @@ class RecipeSummary(BaseModel):
     created_at: datetime
     # The first image, or null when the recipe has none.
     cover: RecipeImage | None
+    nutrition: Nutrition | None
+    labels: list[Label]
 
 
 class RecipeVideo(BaseModel):
@@ -205,6 +285,8 @@ class RecipeDetail(BaseModel):
     # In display order; the first image is the cover.
     images: list[RecipeImage]
     videos: list[RecipeVideo]
+    nutrition: Nutrition | None
+    labels: list[Label]
 
 
 # Assistant
@@ -289,3 +371,158 @@ class AuthSession(BaseModel):
     token: str
     expires_at: datetime
     user: User
+
+
+# Labels, comments, portions
+
+
+class LabelCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+
+
+class RecipeLabelsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label_ids: list[uuid.UUID]
+
+
+Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+OptionalNote = Annotated[Note | None, BeforeValidator(_blank_to_none)]
+
+
+class CommentCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    body: Note
+
+
+class RecipeComment(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    body: str
+    created_at: datetime
+
+
+class ServingsChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    servings: Annotated[int, Field(ge=1)]
+
+
+# Assistant: nutrition, import, invent
+
+
+class NutritionEstimateRequest(BaseModel):
+    """The recipe as it stands in the editor. Nothing is saved."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    locale: Locale
+    title: Title
+    servings: Annotated[int, Field(ge=1)] | None = None
+    ingredients: Annotated[list[Line], Field(max_length=MAX_LIST_ITEMS)]
+
+
+class RecipeDraft(BaseModel):
+    """A recipe for the form to fill in. The assistant has not saved it."""
+
+    title: str
+    description: str | None
+    servings: int | None
+    prep_minutes: int | None
+    cook_minutes: int | None
+    ingredients: list[str]
+    steps: list[str]
+
+
+ImportText = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20_000)
+]
+ImportURL = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+
+
+class RecipeImportRequest(BaseModel):
+    """Exactly one of `text` or `url`. A url is fetched and then parsed; nothing is saved."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    locale: Locale
+    text: ImportText | None = None
+    url: ImportURL | None = None
+
+    @model_validator(mode="after")
+    def one_source(self) -> "RecipeImportRequest":
+        if (self.text is None) == (self.url is None):
+            raise PydanticCustomError("import_source", "provide text or a url, not both")
+        if self.url is not None:
+            parts = urlsplit(self.url)
+            if parts.scheme not in {"http", "https"} or not parts.hostname:
+                raise PydanticCustomError("import_url", "url must be http or https")
+        return self
+
+
+class RecipeInventRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    locale: Locale
+    request: AssistantRequestText
+
+
+# Family and meal plan
+
+PersonName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+DailyCalories = Annotated[int, Field(ge=0, le=20_000)]
+MealSlot = Literal["breakfast", "lunch", "dinner", "snack"]
+
+
+class FamilyMemberWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: PersonName
+    preferences: OptionalNote = None
+    daily_calories: DailyCalories | None = None
+    health_conditions: OptionalNote = None
+
+
+class FamilyMember(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    name: str
+    preferences: str | None
+    daily_calories: int | None
+    health_conditions: str | None
+    created_at: datetime
+
+
+class MealPlanCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    member_id: uuid.UUID
+    recipe_slug: str
+    day: date
+    slot: MealSlot
+    servings: Annotated[int, Field(ge=1)] | None = None
+
+
+class MealPlanUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    recipe_slug: str
+    day: date
+    slot: MealSlot
+    servings: Annotated[int, Field(ge=1)] | None = None
+
+
+class MealPlanEntry(BaseModel):
+    id: uuid.UUID
+    member_id: uuid.UUID
+    recipe_id: uuid.UUID
+    recipe_slug: str
+    recipe_title: str
+    day: date
+    slot: MealSlot
+    servings: int | None
