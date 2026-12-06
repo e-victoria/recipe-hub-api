@@ -201,6 +201,8 @@ def test_list_recipes_in_requested_locale(client: TestClient) -> None:
             "cook_minutes": 40,
             "created_at": items[0]["created_at"],
             "cover": None,
+            "nutrition": None,
+            "labels": [],
         }
     ]
 
@@ -335,6 +337,8 @@ def test_get_recipe_in_requested_locale(client: TestClient) -> None:
         "updated_at": created["updated_at"],
         "images": [],
         "videos": [],
+        "nutrition": None,
+        "labels": [],
     }
 
 
