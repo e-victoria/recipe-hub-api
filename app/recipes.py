@@ -9,10 +9,17 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app import models, schemas
+from app.assistant import (
+    AssistantUnavailable,
+    NutritionAssistant,
+    get_nutrition_assistant,
+    to_nutrition,
+)
 from app.auth import CurrentUser
 from app.db import get_session
 from app.labels import labels_for_ids, labels_out
 from app.portions import scale_ingredients
+from app.ratelimit import RateLimits, get_rate_limits
 from app.slugs import slugify
 from app.storage import (
     IMAGE_CONTENT_TYPES,
@@ -27,6 +34,9 @@ from app.storage import (
 )
 
 router = APIRouter(prefix="/recipes", tags=["recipes"])
+
+NutritionDep = Annotated[NutritionAssistant | None, Depends(get_nutrition_assistant)]
+LimitsDep = Annotated[RateLimits, Depends(get_rate_limits)]
 
 SessionDep = Annotated[Session, Depends(get_session)]
 StorageDep = Annotated[ImageStorage, Depends(get_storage)]
@@ -121,6 +131,11 @@ def nutrition_out(nutrition: models.RecipeNutrition | None) -> schemas.Nutrition
     )
 
 
+def sorted_media[T: models.Image | models.Video](items: Iterable[T]) -> list[T]:
+    """Display order. The relationship sorts on load; this also covers a reorder in this request."""
+    return sorted(items, key=lambda item: (item.position, str(item.id)))
+
+
 def detail_out(
     recipe: models.Recipe, text: models.RecipeTranslation, storage: ImageStorage
 ) -> schemas.RecipeDetail:
@@ -137,8 +152,8 @@ def detail_out(
         cook_minutes=recipe.cook_minutes,
         created_at=recipe.created_at,
         updated_at=recipe.updated_at,
-        images=[image_out(image, storage) for image in recipe.images],
-        videos=[video_out(video, storage) for video in recipe.videos],
+        images=[image_out(image, storage) for image in sorted_media(recipe.images)],
+        videos=[video_out(video, storage) for video in sorted_media(recipe.videos)],
         nutrition=nutrition_out(recipe.nutrition),
         labels=labels_out(recipe.labels),
     )
@@ -226,7 +241,7 @@ def list_recipes(
                 prep_minutes=recipe.prep_minutes,
                 cook_minutes=recipe.cook_minutes,
                 created_at=recipe.created_at,
-                cover=image_out(recipe.images[0], storage) if recipe.images else None,
+                cover=image_out(sorted_media(recipe.images)[0], storage) if recipe.images else None,
                 nutrition=nutrition_out(recipe.nutrition),
                 labels=labels_out(recipe.labels),
             )
@@ -426,6 +441,108 @@ def add_video(
     return video_out(video, storage)
 
 
+def _take_media[T: models.Image | models.Video](
+    items: list[T], media_id: uuid.UUID, missing: str
+) -> T:
+    match = next((item for item in items if item.id == media_id), None)
+    if match is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=missing)
+    return match
+
+
+def _order_media(items: Iterable[models.Image | models.Video], ids: list[uuid.UUID]) -> None:
+    """`ids` must be exactly these items, in the new display order."""
+    by_id = {item.id: item for item in items}
+    if len(ids) != len(by_id) or set(ids) != set(by_id):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, detail="media order must list every item once"
+        )
+    for position, media_id in enumerate(ids):
+        by_id[media_id].position = position
+
+
+@router.delete(
+    "/{slug}/images/{image_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+)
+def delete_image(
+    slug: str,
+    image_id: uuid.UUID,
+    session: SessionDep,
+    storage: StorageDep,
+    user: CurrentUser,
+) -> Response:
+    """Remove one photo and its stored file. Someone else's recipe, or a missing photo, is a 404."""
+    recipe = find_recipe(session, user, slug)
+    image = _take_media(list(recipe.images), image_id, "image not found")
+    key = image.storage_key
+    recipe.images.remove(image)
+    session.commit()
+    storage.delete(key)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.put(
+    "/{slug}/images/order", response_model=schemas.RecipeDetail, status_code=status.HTTP_200_OK
+)
+def order_images(
+    slug: str,
+    body: schemas.MediaOrder,
+    session: SessionDep,
+    storage: StorageDep,
+    user: CurrentUser,
+    locale: models.Locale = models.Locale.en,
+) -> schemas.RecipeDetail:
+    """Set the photo order. The first id becomes the cover."""
+    recipe = find_recipe(session, user, slug)
+    _order_media(recipe.images, body.ids)
+    recipe.updated_at = func.now()
+    session.commit()
+    return detail_out(recipe, pick_translation(recipe.translations, locale), storage)
+
+
+@router.delete(
+    "/{slug}/videos/{video_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+)
+def delete_video(
+    slug: str,
+    video_id: uuid.UUID,
+    session: SessionDep,
+    storage: StorageDep,
+    user: CurrentUser,
+) -> Response:
+    """Remove one video and its stored file. Someone else's recipe, or a missing video, is a 404."""
+    recipe = find_recipe(session, user, slug)
+    video = _take_media(list(recipe.videos), video_id, "video not found")
+    key = video.storage_key
+    recipe.videos.remove(video)
+    session.commit()
+    storage.delete(key)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.put(
+    "/{slug}/videos/order", response_model=schemas.RecipeDetail, status_code=status.HTTP_200_OK
+)
+def order_videos(
+    slug: str,
+    body: schemas.MediaOrder,
+    session: SessionDep,
+    storage: StorageDep,
+    user: CurrentUser,
+    locale: models.Locale = models.Locale.en,
+) -> schemas.RecipeDetail:
+    """Set the video order."""
+    recipe = find_recipe(session, user, slug)
+    _order_media(recipe.videos, body.ids)
+    recipe.updated_at = func.now()
+    session.commit()
+    return detail_out(recipe, pick_translation(recipe.translations, locale), storage)
+
+
 def _nutrition_empty(body: schemas.NutritionUpdate) -> bool:
     return (
         body.calories_kcal is None
@@ -464,6 +581,61 @@ def replace_nutrition(
     recipe.updated_at = func.now()
     session.commit()
     return detail_out(recipe, pick_translation(recipe.translations, locale), storage)
+
+
+def _store_nutrition(recipe: models.Recipe, nutrition: schemas.Nutrition) -> None:
+    values = nutrition.model_dump()
+    if recipe.nutrition is None:
+        recipe.nutrition = models.RecipeNutrition(**values)
+        return
+    for field, value in values.items():
+        setattr(recipe.nutrition, field, value)
+
+
+@router.post(
+    "/{slug}/nutrition/estimate",
+    response_model=schemas.RecipeDetail,
+    status_code=status.HTTP_200_OK,
+)
+def estimate_stored_nutrition(
+    slug: str,
+    session: SessionDep,
+    storage: StorageDep,
+    user: CurrentUser,
+    assistant: NutritionDep,
+    limits: LimitsDep,
+    locale: models.Locale = models.Locale.en,
+) -> schemas.RecipeDetail:
+    """Estimate nutrition from the ingredients when this recipe has none, and save it.
+
+    A recipe that already has nutrition is returned unchanged. So is one with no ingredients.
+    The assistant being off is a 503, and nothing is written.
+    """
+    recipe = find_recipe(session, user, slug)
+    text = pick_translation(recipe.translations, locale)
+    ingredients = [line for line in text.ingredients if line.strip()]
+    if recipe.nutrition is not None or not ingredients:
+        return detail_out(recipe, text, storage)
+    if assistant is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail="assistant not configured")
+    key = str(user.id)
+    if limits.assistant.blocked(key):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, detail="too many requests")
+    limits.assistant.hit(key)
+    request = schemas.NutritionEstimateRequest(
+        locale=text.locale,
+        title=text.title,
+        servings=recipe.servings,
+        ingredients=ingredients,
+    )
+    try:
+        estimated = to_nutrition(assistant.estimate(request), recipe.servings)
+    except AssistantUnavailable:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail="assistant unavailable") from None
+    _store_nutrition(recipe, estimated)
+    recipe.updated_at = func.now()
+    session.commit()
+    return detail_out(recipe, text, storage)
 
 
 @router.put("/{slug}/labels", response_model=schemas.RecipeDetail, status_code=status.HTTP_200_OK)

@@ -46,6 +46,41 @@ def test_create_label_rejects_a_duplicate_key(client: TestClient) -> None:
     assert client.post("/labels", json={"name": "Soup!"}).status_code == 422
 
 
+def test_rename_custom_label(client: TestClient) -> None:
+    label_id = client.post("/labels", json={"name": "Weeknight"}).json()["id"]
+    client.post("/recipes", json=recipe_body())
+    client.put("/recipes/dumplings/labels", json={"label_ids": [label_id]})
+
+    renamed = client.put(f"/labels/{label_id}", json={"name": "Sunday lunch"})
+
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "Sunday lunch"
+    assert renamed.json()["key"] == "sunday-lunch"
+    assert renamed.json()["builtin"] is False
+    assert client.get("/recipes/dumplings").json()["labels"][0]["name"] == "Sunday lunch"
+
+
+def test_rename_rejects_a_taken_or_builtin_name(client: TestClient) -> None:
+    first = client.post("/labels", json={"name": "Weeknight"}).json()["id"]
+    client.post("/labels", json={"name": "Sunday"})
+
+    assert client.put(f"/labels/{first}", json={"name": "Sunday"}).status_code == 422
+    assert client.put(f"/labels/{first}", json={"name": "Kids friendly"}).status_code == 422
+    names = {item["key"]: item["name"] for item in client.get("/labels").json()}
+    assert names["weeknight"] == "Weeknight"
+
+
+def test_rename_label_is_private(
+    client: TestClient, stranger: TestClient, anon: TestClient
+) -> None:
+    label_id = client.post("/labels", json={"name": "Weeknight"}).json()["id"]
+    builtin_id = client.get("/labels").json()[0]["id"]
+
+    assert anon.put(f"/labels/{label_id}", json={"name": "Sunday"}).status_code == 401
+    assert stranger.put(f"/labels/{label_id}", json={"name": "Sunday"}).status_code == 404
+    assert client.put(f"/labels/{builtin_id}", json={"name": "Sunday"}).status_code == 404
+
+
 def test_delete_custom_label(client: TestClient) -> None:
     label_id = client.post("/labels", json={"name": "Weeknight"}).json()["id"]
 
@@ -139,5 +174,6 @@ def test_openapi_describes_labels(client: TestClient) -> None:
     paths = client.get("/openapi.json").json()["paths"]
     assert paths["/labels"]["get"]["security"]
     assert paths["/labels"]["post"]["security"]
+    assert paths["/labels/{label_id}"]["put"]["security"]
     assert paths["/labels/{label_id}"]["delete"]["security"]
     assert paths["/recipes/{slug}/labels"]["put"]["security"]

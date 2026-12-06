@@ -165,7 +165,70 @@ def test_openapi_describes_nutrition(client: TestClient) -> None:
     paths = client.get("/openapi.json").json()["paths"]
 
     assert paths["/recipes/{slug}/nutrition"]["put"]["security"]
+    assert paths["/recipes/{slug}/nutrition/estimate"]["post"]["security"]
     assert paths["/assistant/nutrition"]["post"]["security"]
+
+
+def test_estimate_fills_a_recipe_that_has_no_nutrition(
+    client: TestClient, estimator: FakeNutrition
+) -> None:
+    client.post("/recipes", json=recipe_body())
+
+    response = client.post("/recipes/dumplings/nutrition/estimate")
+
+    assert response.status_code == 200
+    nutrition = response.json()["nutrition"]
+    assert nutrition["source"] == "estimated"
+    assert nutrition["calories_kcal"] == 240
+    assert client.get("/recipes").json()[0]["nutrition"]["source"] == "estimated"
+    assert estimator.calls[0].ingredients == ["200 g flour"]
+
+    again = client.post("/recipes/dumplings/nutrition/estimate")
+    assert again.status_code == 200
+    assert len(estimator.calls) == 1
+
+
+def test_estimate_leaves_manual_nutrition_and_skips_an_empty_list(
+    client: TestClient, estimator: FakeNutrition
+) -> None:
+    client.post("/recipes", json=recipe_body())
+    client.put("/recipes/dumplings/nutrition", json=nutrition_body())
+    client.post(
+        "/recipes",
+        json={
+            "translations": [{"locale": "en", "title": "Soup", "ingredients": []}],
+        },
+    )
+
+    kept = client.post("/recipes/dumplings/nutrition/estimate")
+    empty = client.post("/recipes/soup/nutrition/estimate")
+
+    assert kept.json()["nutrition"]["source"] == "manual"
+    assert empty.json()["nutrition"] is None
+    assert estimator.calls == []
+
+
+def test_estimate_is_private_and_needs_the_assistant(
+    client: TestClient, stranger: TestClient, anon: TestClient
+) -> None:
+    client.post("/recipes", json=recipe_body())
+    app.dependency_overrides[get_nutrition_assistant] = lambda: None
+
+    assert anon.post("/recipes/dumplings/nutrition/estimate").status_code == 401
+    assert stranger.post("/recipes/dumplings/nutrition/estimate").status_code == 404
+    missing = client.post("/recipes/dumplings/nutrition/estimate")
+    assert missing.status_code == 503
+    assert client.get("/recipes/dumplings").json()["nutrition"] is None
+
+
+def test_estimate_reports_an_unavailable_assistant(
+    client: TestClient, estimator: FakeNutrition
+) -> None:
+    client.post("/recipes", json=recipe_body())
+    estimator.error = AssistantUnavailable("down")
+
+    assert client.post("/recipes/dumplings/nutrition/estimate").status_code == 502
+    assert client.get("/recipes/dumplings").json()["nutrition"] is None
 
 
 def test_estimate_returns_numbers_and_saves_nothing(
