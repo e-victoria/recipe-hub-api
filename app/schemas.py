@@ -78,6 +78,21 @@ class IngredientsUpdate(BaseModel):
     ingredients: Annotated[list[Text], Field(max_length=MAX_LIST_ITEMS)]
 
 
+class RecipeUpdate(BaseModel):
+    """Replaces the servings and times, and the text of one existing locale.
+
+    The slug stays as it is, so links keep working. A locale the recipe does not
+    have yet is refused; this does not add a translation.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    servings: Annotated[int, Field(ge=1)] | None
+    prep_minutes: Minutes | None
+    cook_minutes: Minutes | None
+    translation: RecipeTranslationIn
+
+
 class RecipeTranslationOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

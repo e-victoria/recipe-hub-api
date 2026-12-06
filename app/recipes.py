@@ -1,7 +1,7 @@
 from collections.abc import Container, Iterable
 from typing import Annotated, Protocol
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -200,6 +200,46 @@ def get_recipe(
     """One recipe with its media, with text in `locale` where a translation exists."""
     recipe = find_recipe(session, user, slug)
     return detail_out(recipe, pick_translation(recipe.translations, locale), storage)
+
+
+@router.put("/{slug}", response_model=schemas.RecipeDetail, status_code=status.HTTP_200_OK)
+def update_recipe(
+    slug: str,
+    body: schemas.RecipeUpdate,
+    session: SessionDep,
+    storage: StorageDep,
+    user: CurrentUser,
+) -> schemas.RecipeDetail:
+    """Replace the servings and times, and the text in one locale. The slug stays put."""
+    recipe = find_recipe(session, user, slug)
+    text = next((t for t in recipe.translations if t.locale == body.translation.locale), None)
+    if text is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="translation not found")
+    recipe.servings = body.servings
+    recipe.prep_minutes = body.prep_minutes
+    recipe.cook_minutes = body.cook_minutes
+    text.title = body.translation.title
+    text.description = body.translation.description
+    text.ingredients = list(body.translation.ingredients)
+    text.steps = list(body.translation.steps)
+    recipe.updated_at = func.now()
+    session.commit()
+    return detail_out(recipe, text, storage)
+
+
+@router.delete("/{slug}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
+def delete_recipe(
+    slug: str, session: SessionDep, storage: StorageDep, user: CurrentUser
+) -> Response:
+    """Delete this recipe and the files stored for it."""
+    recipe = find_recipe(session, user, slug)
+    keys = [image.storage_key for image in recipe.images]
+    keys += [video.storage_key for video in recipe.videos]
+    session.delete(recipe)
+    session.commit()
+    for key in keys:
+        storage.delete(key)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.put(
