@@ -141,8 +141,12 @@ def update_meal(
     session: SessionDep,
     user: CurrentUser,
 ) -> schemas.MealPlanEntry:
-    """Change the dish, the day, the slot or the servings. A colliding slot is a 409."""
+    """Change the person, the dish, the day, the slot or the servings. A colliding slot is a 409."""
     entry = find_entry(session, user, entry_id)
+    if body.member_id is not None:
+        member = find_member(session, user, body.member_id)
+        entry.member_id = member.id
+        entry.member = member
     recipe = find_recipe(session, user, body.recipe_slug)
     entry.recipe_id = recipe.id
     entry.recipe = recipe

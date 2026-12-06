@@ -267,6 +267,21 @@ class VideoCreate(BaseModel):
     storage_key: str
 
 
+class MediaOrder(BaseModel):
+    """Every image or video of one recipe, once, in display order. The first image is the cover."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ids: list[uuid.UUID]
+
+    @field_validator("ids")
+    @classmethod
+    def once_each(cls, value: list[uuid.UUID]) -> list[uuid.UUID]:
+        if len(value) != len(set(value)):
+            raise ValueError("duplicate id")
+        return value
+
+
 class RecipeDetail(BaseModel):
     """A full recipe in one locale. `locale` says which one the text is in."""
 
@@ -515,6 +530,8 @@ class MealPlanUpdate(BaseModel):
     day: date
     slot: MealSlot
     servings: Annotated[int, Field(ge=1)] | None = None
+    # Omitted keeps the person this meal is already planned for.
+    member_id: uuid.UUID | None = None
 
 
 class MealPlanEntry(BaseModel):

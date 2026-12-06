@@ -99,6 +99,67 @@ def test_update_meal(client: TestClient) -> None:
     assert updated.json()["servings"] == 1
 
 
+def test_update_can_move_a_meal_to_another_person(client: TestClient) -> None:
+    client.post("/recipes", json=recipe("Dumplings"))
+    ada = client.post("/family", json={"name": "Ada"}).json()["id"]
+    bea = client.post("/family", json={"name": "Bea"}).json()["id"]
+    entry_id = client.post(
+        "/meal-plan",
+        json={
+            "member_id": ada,
+            "recipe_slug": "dumplings",
+            "day": "2026-12-06",
+            "slot": "lunch",
+        },
+    ).json()["id"]
+
+    updated = client.put(
+        f"/meal-plan/{entry_id}",
+        json={
+            "member_id": bea,
+            "recipe_slug": "dumplings",
+            "day": "2026-12-06",
+            "slot": "dinner",
+            "servings": 2,
+        },
+    )
+
+    assert updated.status_code == 200
+    assert updated.json()["member_id"] == bea
+    assert updated.json()["slot"] == "dinner"
+    assert updated.json()["servings"] == 2
+
+
+def test_update_rejects_someone_elses_family_member(
+    client: TestClient, stranger: TestClient
+) -> None:
+    client.post("/recipes", json=recipe("Dumplings"))
+    ada = client.post("/family", json={"name": "Ada"}).json()["id"]
+    olek = stranger.post("/family", json={"name": "Olek"}).json()["id"]
+    entry_id = client.post(
+        "/meal-plan",
+        json={
+            "member_id": ada,
+            "recipe_slug": "dumplings",
+            "day": "2026-12-06",
+            "slot": "lunch",
+        },
+    ).json()["id"]
+
+    response = client.put(
+        f"/meal-plan/{entry_id}",
+        json={"member_id": olek, "recipe_slug": "dumplings", "day": "2026-12-06", "slot": "lunch"},
+    )
+
+    assert response.status_code == 404
+    assert (
+        client.get("/meal-plan", params={"start": "2026-12-06", "end": "2026-12-06"}).json()[0][
+            "member_id"
+        ]
+        == ada
+    )
+
+
 def test_update_into_a_taken_slot_is_409(client: TestClient) -> None:
     client.post("/recipes", json=recipe("Dumplings"))
     member_id = client.post("/family", json={"name": "Ada"}).json()["id"]

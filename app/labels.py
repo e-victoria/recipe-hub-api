@@ -114,6 +114,39 @@ def create_label(
     return label_out(label)
 
 
+@router.put("/{label_id}", response_model=schemas.Label, status_code=status.HTTP_200_OK)
+def rename_label(
+    label_id: uuid.UUID, body: schemas.LabelCreate, session: SessionDep, user: CurrentUser
+) -> schemas.Label:
+    """Rename one of this user's custom labels. A built-in, or someone else's, is a 404."""
+    label = session.scalars(
+        select(models.Label).where(models.Label.id == label_id, models.Label.owner_id == user.id)
+    ).one_or_none()
+    if label is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="label not found")
+    key = slugify(body.name)
+    if key in models.BUILTIN_LABEL_KEYS:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail="label already exists")
+    if key != label.key:
+        taken = session.scalars(
+            select(models.Label).where(models.Label.owner_id == user.id, models.Label.key == key)
+        ).one_or_none()
+        if taken is not None:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT, detail="label already exists"
+            )
+    label.name = body.name
+    label.key = key
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, detail="label already exists"
+        ) from None
+    return label_out(label)
+
+
 @router.delete("/{label_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
 def delete_label(label_id: uuid.UUID, session: SessionDep, user: CurrentUser) -> Response:
     """Delete one of this user's custom labels. A built-in, or someone else's, is a 404."""

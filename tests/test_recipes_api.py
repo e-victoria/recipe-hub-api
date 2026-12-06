@@ -534,6 +534,90 @@ def test_added_media_keeps_upload_order(
     assert [m["url"] for m in media] == [f"https://media.test/{key}" for key in keys]
 
 
+def test_reorder_makes_the_first_image_the_cover(client: TestClient, storage: FakeStorage) -> None:
+    client.post("/recipes", json=recipe_body())
+    ids = []
+    for _ in range(3):
+        key = upload(client, storage, "images", "image/png")
+        ids.append(client.post("/recipes/dumplings/images", json={"storage_key": key}).json()["id"])
+
+    order = [ids[2], ids[0], ids[1]]
+    response = client.put("/recipes/dumplings/images/order", json={"ids": order})
+
+    assert response.status_code == 200
+    assert [image["id"] for image in response.json()["images"]] == order
+    assert client.get("/recipes").json()[0]["cover"]["id"] == ids[2]
+
+
+def test_reorder_videos(client: TestClient, storage: FakeStorage) -> None:
+    client.post("/recipes", json=recipe_body())
+    ids = []
+    for _ in range(2):
+        key = upload(client, storage, "videos", "video/mp4")
+        ids.append(client.post("/recipes/dumplings/videos", json={"storage_key": key}).json()["id"])
+
+    response = client.put("/recipes/dumplings/videos/order", json={"ids": list(reversed(ids))})
+
+    assert response.status_code == 200
+    assert [video["id"] for video in response.json()["videos"]] == list(reversed(ids))
+
+
+def test_media_order_must_list_every_item_once(client: TestClient, storage: FakeStorage) -> None:
+    client.post("/recipes", json=recipe_body())
+    key = upload(client, storage, "images", "image/png")
+    image_id = client.post("/recipes/dumplings/images", json={"storage_key": key}).json()["id"]
+
+    assert client.put("/recipes/dumplings/images/order", json={"ids": []}).status_code == 422
+    assert (
+        client.put(
+            "/recipes/dumplings/images/order", json={"ids": [image_id, image_id]}
+        ).status_code
+        == 422
+    )
+    assert client.get("/recipes/dumplings").json()["images"][0]["id"] == image_id
+
+
+def test_delete_image_removes_the_file(client: TestClient, storage: FakeStorage) -> None:
+    client.post("/recipes", json=recipe_body())
+    key = upload(client, storage, "images", "image/png")
+    image_id = client.post("/recipes/dumplings/images", json={"storage_key": key}).json()["id"]
+
+    response = client.delete(f"/recipes/dumplings/images/{image_id}")
+
+    assert response.status_code == 204
+    assert response.content == b""
+    assert key not in storage.objects
+    assert client.get("/recipes/dumplings").json()["images"] == []
+    assert client.get("/recipes").json()[0]["cover"] is None
+
+
+def test_delete_video_removes_the_file(client: TestClient, storage: FakeStorage) -> None:
+    client.post("/recipes", json=recipe_body())
+    key = upload(client, storage, "videos", "video/mp4")
+    video_id = client.post("/recipes/dumplings/videos", json={"storage_key": key}).json()["id"]
+
+    assert client.delete(f"/recipes/dumplings/videos/{video_id}").status_code == 204
+    assert key not in storage.objects
+    assert client.get("/recipes/dumplings").json()["videos"] == []
+
+
+def test_delete_and_reorder_media_are_private(
+    client: TestClient, stranger: TestClient, anon: TestClient, storage: FakeStorage
+) -> None:
+    client.post("/recipes", json=recipe_body())
+    key = upload(client, storage, "images", "image/png")
+    image_id = client.post("/recipes/dumplings/images", json={"storage_key": key}).json()["id"]
+    missing = "00000000-0000-4000-8000-000000000099"
+
+    assert anon.delete(f"/recipes/dumplings/images/{image_id}").status_code == 401
+    assert stranger.delete(f"/recipes/dumplings/images/{image_id}").status_code == 404
+    assert client.delete(f"/recipes/dumplings/images/{missing}").status_code == 404
+    assert (
+        stranger.put("/recipes/dumplings/images/order", json={"ids": [image_id]}).status_code == 404
+    )
+    assert client.get("/recipes/dumplings").json()["images"][0]["id"] == image_id
+
+
 def test_add_media_rejects_a_key_nothing_was_uploaded_to(client: TestClient) -> None:
     recipe = client.post("/recipes", json=recipe_body()).json()
     key = f"recipes/{recipe['id']}/missing.png"
@@ -592,6 +676,9 @@ def test_openapi_describes_media_routes(client: TestClient) -> None:
     for kind in ("images", "videos"):
         assert "post" in paths[f"/recipes/{{slug}}/{kind}"]
         assert "post" in paths[f"/recipes/{{slug}}/{kind}/uploads"]
+        assert paths[f"/recipes/{{slug}}/{kind}/order"]["put"]["security"]
+        item = "image_id" if kind == "images" else "video_id"
+        assert paths[f"/recipes/{{slug}}/{kind}/{{{item}}}"]["delete"]["security"]
 
 
 # Accounts: every recipe route needs a signed-in user and sees only that user's recipes.
